@@ -1,10 +1,12 @@
 /** 하늘뫼농원 주문앱 - Code.gs (구글 시트에 연결된 스크립트)
  *  화면은 GitHub Pages(SITE)에 있고, 이 스크립트는 doPost로 데이터만 주고받습니다. */
-const VER = 'v20';
+const VER = 'v21';
 const SITE = 'https://andong-apple.github.io/';
 const ORD = '현재주문', CFG = '설정', TZ = 'Asia/Seoul';
 // 한 주문에 받는 곳이 여러 개면 받는 곳마다 한 줄. 입금자·옵션·수량·금액·상태는 맨 윗줄에만 기록
 const HEAD = ['주문번호','주문시각','입금일자','입금자명','연락처','받는사람','받는사람연락처','우편번호','배송지','보낼수량','옵션','수량','금액','상태'];
+// 시트에 암호화해서 저장하는 개인정보 열. 판매자 화면에서만 풀어서 보여줌
+const SECRET = ['입금자명','연락처','받는사람','받는사람연락처','우편번호','배송지'];
 const DEFAULT = {
   name: '감홍사과',
   intro: '30년 경력 전문 농장에서 정성껏 키운 햇사과입니다.',
@@ -94,6 +96,87 @@ function resetPassword() {
   P.setProperty('PW', hash_('1234')); P.deleteProperty('PWV'); P.deleteProperty('SALT');
   P.setProperty('GEN', String(Number(P.getProperty('GEN') || 0) + 1)); // 기존 로그인 모두 해제
   Logger.log('완료: 비밀번호가 1234로 초기화되었습니다. (' + VER + ')');
+}
+
+/* ---------- 개인정보 암호화 ----------
+ * 이름·연락처·주소·우편번호는 시트에 암호화된 글자('v1:...')로만 저장합니다.
+ * 열쇠(ENCKEY)는 시트가 아니라 스크립트 속성에 있으므로, 시트 파일이나 공유 링크만
+ * 빠져나가도 내용을 알 수 없습니다. 판매자 화면은 서버가 풀어서 보여주므로 평소와 똑같습니다.
+ * 방식: HMAC-SHA256 키스트림(한 건마다 다른 무작위 값 사용) + HMAC 검증표식.
+ * 주의: 열쇠를 지우면 기존 주문의 개인정보를 다시 볼 수 없습니다. */
+const TAG = 'v1:';
+function byte_(v) { v &= 255; return v > 127 ? v - 256 : v; }
+function rand_(n) {
+  let out = [];
+  while (out.length < n) {
+    out = out.concat(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256,
+      Utilities.getUuid() + ':' + Math.random() + ':' + new Date().getTime()));
+  }
+  return out.slice(0, n);
+}
+function key_() {
+  const P = PROPS();
+  let k = P.getProperty('ENCKEY');
+  if (!k) { k = Utilities.base64Encode(rand_(32)); P.setProperty('ENCKEY', k); }
+  return Utilities.base64Decode(k);
+}
+function stream_(key, nonce, len) {
+  const out = [];
+  for (let i = 0; out.length < len; i++) {
+    const blk = Utilities.computeHmacSha256Signature(
+      nonce.concat([(i >> 24) & 255, (i >> 16) & 255, (i >> 8) & 255, i & 255].map(byte_)), key);
+    for (let j = 0; j < blk.length && out.length < len; j++) out.push(blk[j]);
+  }
+  return out;
+}
+function enc_(text) {
+  text = String(text == null ? '' : text);
+  if (!text || text.indexOf(TAG) === 0) return text;
+  const key = key_(), nonce = rand_(12), data = Utilities.newBlob(text).getBytes();
+  const ks = stream_(key, nonce, data.length);
+  const body = nonce.concat(data.map(function (b, i) { return byte_((b & 255) ^ (ks[i] & 255)); }));
+  return TAG + Utilities.base64Encode(body.concat(Utilities.computeHmacSha256Signature(body, key).slice(0, 16)));
+}
+function dec_(text) {
+  text = String(text == null ? '' : text);
+  if (text.indexOf(TAG) !== 0) return text; // 암호화 전에 쌓인 주문은 그대로
+  try {
+    const all = Utilities.base64Decode(text.slice(TAG.length)), key = key_();
+    if (all.length < 28) return text;
+    const body = all.slice(0, all.length - 16), want = all.slice(all.length - 16);
+    const got = Utilities.computeHmacSha256Signature(body, key).slice(0, 16);
+    let bad = 0;
+    for (let i = 0; i < 16; i++) bad |= (got[i] ^ want[i]);
+    if (bad) return '(복호화 실패)';
+    const nonce = body.slice(0, 12), ct = body.slice(12), ks = stream_(key, nonce, ct.length);
+    return Utilities.newBlob(ct.map(function (b, i) { return byte_((b & 255) ^ (ks[i] & 255)); })).getDataAsString();
+  } catch (e) { return '(복호화 실패)'; }
+}
+/** 한 줄(열 순서는 head 기준)에서 개인정보 열만 암호화/복호화 */
+function mapSecret_(row, head, fn) {
+  return row.map(function (v, i) { return SECRET.indexOf(head[i]) >= 0 ? fn(v) : v; });
+}
+/** 암호화를 쓰기 전에 쌓여 있던 주문(현재주문 + 날짜_차수 보관 탭)을 한 번만 암호화 */
+function migrateEncrypt_() {
+  ss_().getSheets().forEach(function (sh) {
+    const nm = sh.getName();
+    if (nm !== ORD && !/^\d{4}-\d{2}-\d{2}_차수\d*$/.test(nm)) return;
+    const last = sh.getLastRow(), cols = sh.getLastColumn();
+    if (last < 2 || cols < 1) return;
+    const head = sh.getRange(1, 1, 1, cols).getDisplayValues()[0];
+    SECRET.forEach(function (h) {
+      const c = head.indexOf(h);
+      if (c < 0) return;
+      const rg = sh.getRange(2, c + 1, last - 1, 1);
+      let changed = false;
+      const out = rg.getDisplayValues().map(function (r) {
+        const v = String(r[0] == null ? '' : r[0]);
+        if (v && v.indexOf(TAG) !== 0) changed = true;
+        return [v ? enc_(v) : ''];
+      });
+      if (changed) { rg.setNumberFormat('@'); rg.setValues(out); }
+    });
+  });
 }
 
 /* ---------- 내부 유틸 ---------- */
@@ -233,8 +316,9 @@ function submitOrder(o) {
     const id = Utilities.formatDate(new Date(), TZ, 'yyMMdd-HHmmss') + '-' + (t.o.getLastRow());
     const now = Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss'), price = Number(opt.price) * qty;
     const rows = rs.map(function (r, k) {
-      return k === 0 ? [id, now, o.date, name, o.phone].concat(r, [optLabel_(opt), qty, price, '접수'])
-                     : [id, '', '', '', ''].concat(r, ['', '', '', '']);
+      const row = k === 0 ? [id, now, o.date, name, o.phone].concat(r, [optLabel_(opt), qty, price, '접수'])
+                          : [id, '', '', '', ''].concat(r, ['', '', '', '']);
+      return mapSecret_(row, HEAD, enc_); // 개인정보는 암호화해서 시트에 기록
     });
     const last = t.o.getLastRow(), need = last + rows.length - t.o.getMaxRows();
     if (need > 0) t.o.insertRowsAfter(t.o.getMaxRows(), need);
@@ -275,8 +359,12 @@ function login(pw) {
 function adminData(t) {
   auth_(t);
   const x = init_();
+  if (PROPS().getProperty('ENCMIG') !== '1') { // 예전 주문 암호화 (최초 1회)
+    try { withLock_(migrateEncrypt_); PROPS().setProperty('ENCMIG', '1'); } catch (e) { /* 다음 접속 때 다시 */ }
+  }
   const last = x.o.getLastRow();
-  const rows = last > 1 ? x.o.getRange(2, 1, last - 1, HEAD.length).getDisplayValues() : [];
+  const rows = (last > 1 ? x.o.getRange(2, 1, last - 1, HEAD.length).getDisplayValues() : [])
+    .map(function (r) { return mapSecret_(r, HEAD, dec_); });
   return { cfg: readCfg_(x.c), head: HEAD, orders: rows, url: ss_().getUrl(), ver: VER, bankAt: PROPS().getProperty('BANKAT') || '', lotteAt: PROPS().getProperty('LOTTEAT') || '' };
 }
 
